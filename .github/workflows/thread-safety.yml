@@ -1,0 +1,89 @@
+name: Thread-safety probes
+
+# Exercises the Session race-condition probes and regression tests on a
+# free-threaded (no-GIL) Python build. The GIL can accidentally mask data
+# races, so the no-GIL build is the meaningful gate here. The probes use
+# deterministic race detection (delay-injection + identity invariants), not
+# luck-based stress, so a single run is conclusive. Any detected race makes
+# the probe process exit non-zero and fails the job.
+
+on:
+  push:
+  pull_request:
+    branches-ignore: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/master') && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  thread-safety:
+    name: 'Race probes (Python ${{ matrix.python-version }})'
+    runs-on: '${{ matrix.os }}'
+    strategy:
+      fail-fast: false
+      matrix:
+        # Run on both the free-threaded build (the real gate) and the
+        # default GIL build (proves the probes/tests are also green there).
+        python-version: ['3.14t', '3.14']
+        os: [ubuntu-latest, macOS-latest]
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - name: 'Set up Python ${{ matrix.python-version }}'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '${{ matrix.python-version }}'
+          allow-prereleases: true
+          check-latest: true
+      - name: Confirm GIL state
+        run: |
+          python -c "import sys; gil = sys._is_gil_enabled() if hasattr(sys, '_is_gil_enabled') else True; print('GIL enabled:', gil)"
+      - name: Install botocore
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+          python -m pip install pytest
+      - name: Run race-condition probes
+        run: |
+          cd tests/thread_safety
+          python probe_races.py
+          python probe_integration.py
+      - name: Run thread-safety regression tests
+        run: |
+          python -m pytest tests/unit/test_session_threadsafety.py -v
+
+  # Run the FULL existing unit suite under the no-GIL build with a hostile
+  # thread-switch interval. The GIL can mask data races; running the whole
+  # suite without it -- and forcing frequent thread switches -- turns every
+  # existing test into a passive concurrency test, exercising far more code
+  # paths than the targeted probes alone.
+  full-suite-no-gil:
+    name: 'Full suite (no-GIL, Python 3.14t)'
+    runs-on: ubuntu-latest
+    env:
+      # The unit-suite conftest drops the thread-switch interval when this is
+      # set, widening any race window the tests happen to exercise.
+      BOTOCORE_AGGRESSIVE_THREAD_SWITCHING: '1'
+    steps:
+      - uses: actions/checkout@1af3b93b6815bc44a9784bd300feb67ff0d1eeb3
+        with:
+          persist-credentials: false
+      - name: 'Set up Python 3.14t'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14t'
+          allow-prereleases: true
+          check-latest: true
+      - name: Install botocore and test deps
+        run: |
+          python -m pip install --upgrade pip
+          python scripts/ci/install
+      - name: Run full unit suite (no-GIL)
+        run: |
+          python -c "import sys; print('GIL enabled:', sys._is_gil_enabled())"
+          python -m pytest tests/unit -q

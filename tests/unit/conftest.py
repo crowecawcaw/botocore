@@ -11,9 +11,24 @@
 # ANY KIND, either express or implied. See the License for the specific
 # language governing permissions and limitations under the License.
 
+import os
+import sys
+
 import pytest
 
 from botocore.context import ClientContext, reset_context, set_context
+
+# When BOTOCORE_AGGRESSIVE_THREAD_SWITCHING is set (the no-GIL CI job sets it),
+# force a very small thread-switch interval for the whole suite. This widens
+# any race window the existing tests happen to exercise, turning the ordinary
+# suite into a passive concurrency test when run under the free-threaded build.
+if os.environ.get('BOTOCORE_AGGRESSIVE_THREAD_SWITCHING', '') not in (
+    '',
+    '0',
+    'false',
+    'False',
+):
+    sys.setswitchinterval(1e-6)
 
 
 @pytest.fixture

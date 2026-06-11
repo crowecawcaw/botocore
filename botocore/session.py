@@ -21,6 +21,7 @@ import logging
 import os
 import platform
 import socket
+import threading
 import warnings
 
 import botocore.client
@@ -152,6 +153,13 @@ class Session:
             self._session_instance_vars['profile'] = profile
         self._client_config = None
         self._last_client_region_used = None
+        # Guards lazy initialization of the cached attributes above
+        # (_credentials, _auth_token, _config, _profile, _profile_map). An
+        # RLock so a thread that already holds the lock can re-enter via a
+        # nested session call without self-deadlocking. Lock order is
+        # session-lock then component-lock; component factories do not acquire
+        # this lock, so there is no cycle.
+        self._lock = threading.RLock()
         self._components = ComponentLocator()
         self._internal_components = ComponentLocator()
         self._register_components()
@@ -307,14 +315,17 @@ class Session:
         # otherwise it will return the cached value.  The profile map
         # is a list of profile names, to the config values for the profile.
         if self._profile_map is None:
-            self._profile_map = self.full_config['profiles']
+            with self._lock:
+                if self._profile_map is None:
+                    self._profile_map = self.full_config['profiles']
         return self._profile_map
 
     @property
     def profile(self):
         if self._profile is None:
-            profile = self.get_config_variable('profile')
-            self._profile = profile
+            with self._lock:
+                if self._profile is None:
+                    self._profile = self.get_config_variable('profile')
         return self._profile
 
     def get_config_variable(self, logical_name, methods=None):
@@ -436,29 +447,37 @@ class Session:
         :rtype: dict
         """
         if self._config is None:
-            try:
-                config_file = self.get_config_variable('config_file')
-                self._config = botocore.configloader.load_config(config_file)
-            except ConfigNotFound:
-                self._config = {'profiles': {}}
-            try:
-                # Now we need to inject the profiles from the
-                # credentials file.  We don't actually need the values
-                # in the creds file, only the profile names so that we
-                # can validate the user is not referring to a nonexistent
-                # profile.
-                cred_file = self.get_config_variable('credentials_file')
-                cred_profiles = botocore.configloader.raw_config_parse(
-                    cred_file
-                )
-                for profile in cred_profiles:
-                    cred_vars = cred_profiles[profile]
-                    if profile not in self._config['profiles']:
-                        self._config['profiles'][profile] = cred_vars
-                    else:
-                        self._config['profiles'][profile].update(cred_vars)
-            except ConfigNotFound:
-                pass
+            with self._lock:
+                if self._config is None:
+                    # Build into a local and publish to self._config once
+                    # fully merged, so a concurrent reader on the unlocked
+                    # fast path does not observe a half-merged dict.
+                    try:
+                        config_file = self.get_config_variable('config_file')
+                        config = botocore.configloader.load_config(config_file)
+                    except ConfigNotFound:
+                        config = {'profiles': {}}
+                    try:
+                        # Now we need to inject the profiles from the
+                        # credentials file.  We don't actually need the values
+                        # in the creds file, only the profile names so that we
+                        # can validate the user is not referring to a
+                        # nonexistent profile.
+                        cred_file = self.get_config_variable(
+                            'credentials_file'
+                        )
+                        cred_profiles = botocore.configloader.raw_config_parse(
+                            cred_file
+                        )
+                        for profile in cred_profiles:
+                            cred_vars = cred_profiles[profile]
+                            if profile not in config['profiles']:
+                                config['profiles'][profile] = cred_vars
+                            else:
+                                config['profiles'][profile].update(cred_vars)
+                    except ConfigNotFound:
+                        pass
+                    self._config = config
         return self._config
 
     def get_default_client_config(self):
@@ -517,9 +536,11 @@ class Session:
 
         """
         if self._credentials is None:
-            self._credentials = self._components.get_component(
-                'credential_provider'
-            ).load_credentials()
+            with self._lock:
+                if self._credentials is None:
+                    self._credentials = self._components.get_component(
+                        'credential_provider'
+                    ).load_credentials()
         return self._credentials
 
     def get_auth_token(self, **kwargs):
@@ -539,7 +560,9 @@ class Session:
                 return auth_token
 
         if self._auth_token is None:
-            self._auth_token = provider.load_token()
+            with self._lock:
+                if self._auth_token is None:
+                    self._auth_token = provider.load_token()
         return self._auth_token
 
     def user_agent(self):
@@ -1189,46 +1212,91 @@ class Session:
 
 
 class ComponentLocator:
-    """Service locator for session components."""
+    """Service locator for session components.
+
+    A single ``ComponentLocator`` may be shared across threads that
+    concurrently call ``get_component`` (e.g. via a shared ``Session``).
+    Lazily-registered components are built once under concurrent first-access
+    using per-component-name lock striping:
+
+    * Each name has its own lock, so independent components can be built in
+      parallel rather than serialized on a global lock.
+    * A factory that re-enters the locator for a different component (e.g. the
+      ``endpoint_resolver`` factory fetching ``data_loader``) acquires a
+      different name's lock, so it does not self-deadlock. This assumes the
+      component dependency graph is acyclic, which it is.
+    """
 
     def __init__(self):
         self._components = {}
         self._deferred = {}
+        # Guards mutation of self._deferred / self._components and of the
+        # _build_locks map. Held only briefly, not across a factory call.
+        self._lock = threading.Lock()
+        # name -> Lock used to serialize the lazy build of that one component.
+        self._build_locks = {}
+
+    def _build_lock_for(self, name):
+        with self._lock:
+            lock = self._build_locks.get(name)
+            if lock is None:
+                lock = threading.Lock()
+                self._build_locks[name] = lock
+            return lock
 
     def get_component(self, name):
-        if name in self._deferred:
-            factory = self._deferred[name]
-            self._components[name] = factory()
-            # Only delete the component from the deferred dict after
-            # successfully creating the object from the factory as well as
-            # injecting the instantiated value into the _components dict.
-            try:
-                del self._deferred[name]
-            except KeyError:
-                # If we get here, it's likely that get_component was called
-                # concurrently from multiple threads, and another thread
-                # already deleted the entry. This means the factory was
-                # probably called twice, but cleaning up the deferred entry
-                # should not crash outright.
-                pass
+        # Fast path: already built. A plain dict read is safe here; if it
+        # misses we fall through to the locked build path and re-check.
         try:
             return self._components[name]
         except KeyError:
-            raise ValueError(f"Unknown component: {name}")
+            pass
+
+        with self._lock:
+            is_deferred = name in self._deferred
+        if not is_deferred:
+            # Either it was registered eagerly and is now present, or it's
+            # unknown. Re-check the built components.
+            try:
+                return self._components[name]
+            except KeyError:
+                raise ValueError(f"Unknown component: {name}")
+
+        # Serialize the build of this component. We don't hold self._lock while
+        # calling the factory, since the factory may re-enter the locator for
+        # other components.
+        build_lock = self._build_lock_for(name)
+        with build_lock:
+            # Double-checked locking: another thread may have built it while
+            # we waited for build_lock.
+            try:
+                return self._components[name]
+            except KeyError:
+                pass
+            with self._lock:
+                factory = self._deferred.get(name)
+            if factory is None:
+                # Built (and deferred entry removed) by another thread between
+                # our checks, or replaced by an eager registration.
+                try:
+                    return self._components[name]
+                except KeyError:
+                    raise ValueError(f"Unknown component: {name}")
+            component = factory()
+            with self._lock:
+                self._components[name] = component
+                self._deferred.pop(name, None)
+            return component
 
     def register_component(self, name, component):
-        self._components[name] = component
-        try:
-            del self._deferred[name]
-        except KeyError:
-            pass
+        with self._lock:
+            self._components[name] = component
+            self._deferred.pop(name, None)
 
     def lazy_register_component(self, name, no_arg_factory):
-        self._deferred[name] = no_arg_factory
-        try:
-            del self._components[name]
-        except KeyError:
-            pass
+        with self._lock:
+            self._deferred[name] = no_arg_factory
+            self._components.pop(name, None)
 
 
 class SessionVarDict(MutableMapping):

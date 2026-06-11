@@ -12,6 +12,7 @@
 # language governing permissions and limitations under the License.
 import copy
 import logging
+import threading
 from collections import deque, namedtuple
 
 from botocore.compat import accepts_kwargs
@@ -201,6 +202,16 @@ class HierarchicalEmitter(BaseEventHooks):
         # This is used to ensure that unique_id's are only
         # registered once.
         self._unique_id_handlers = {}
+        # Guards access to the mutable state above (the handler trie, the
+        # lookup cache, and the unique-id bookkeeping) so a single emitter can
+        # be shared across threads (e.g. via a shared Session) while handlers
+        # are registered/unregistered concurrently with emits. Reentrant
+        # because a handler may re-enter the emitter (a registered handler that
+        # registers/unregisters another handler), and because _register_first /
+        # _register_last / _register delegate to _register_section. Handler
+        # functions are invoked outside this lock (see _emit), so slow or
+        # re-entrant handlers do not serialize or deadlock.
+        self._lock = threading.RLock()
 
     def _emit(self, event_name, kwargs, stop_on_response=False):
         """
@@ -221,17 +232,22 @@ class HierarchicalEmitter(BaseEventHooks):
                  handlers.
         """
         responses = []
-        # Invoke the event handlers from most specific
-        # to least specific, each time stripping off a dot.
-        handlers_to_call = self._lookup_cache.get(event_name)
-        if handlers_to_call is None:
-            handlers_to_call = self._handlers.prefix_search(event_name)
-            self._lookup_cache[event_name] = handlers_to_call
-        elif not handlers_to_call:
-            # Short circuit and return an empty response is we have
-            # no handlers to call.  This is the common case where
-            # for the majority of signals, nothing is listening.
-            return []
+        # Resolve the list of handlers to call under the lock to get a
+        # consistent snapshot even if another thread is concurrently
+        # registering/unregistering. prefix_search returns a fresh deque, so
+        # once we have it we can drop the lock and invoke the handlers without
+        # holding it. Handlers are arbitrary user code that may be slow or
+        # re-enter the emitter, so they are not called under the lock.
+        with self._lock:
+            handlers_to_call = self._lookup_cache.get(event_name)
+            if handlers_to_call is None:
+                handlers_to_call = self._handlers.prefix_search(event_name)
+                self._lookup_cache[event_name] = handlers_to_call
+            elif not handlers_to_call:
+                # Short circuit and return an empty response is we have
+                # no handlers to call.  This is the common case where
+                # for the majority of signals, nothing is listening.
+                return []
         kwargs['event_name'] = event_name
         responses = []
         for handler in handlers_to_call:
@@ -306,46 +322,52 @@ class HierarchicalEmitter(BaseEventHooks):
     def _register_section(
         self, event_name, handler, unique_id, unique_id_uses_count, section
     ):
-        if unique_id is not None:
-            if unique_id in self._unique_id_handlers:
-                # We've already registered a handler using this unique_id
-                # so we don't need to register it again.
-                count = self._unique_id_handlers[unique_id].get('count', None)
-                if unique_id_uses_count:
-                    if not count:
-                        raise ValueError(
-                            f"Initial registration of  unique id {unique_id} was "
-                            "specified to use a counter. Subsequent register "
-                            "calls to unique id must specify use of a counter "
-                            "as well."
-                        )
+        with self._lock:
+            if unique_id is not None:
+                if unique_id in self._unique_id_handlers:
+                    # We've already registered a handler using this unique_id
+                    # so we don't need to register it again.
+                    count = self._unique_id_handlers[unique_id].get(
+                        'count', None
+                    )
+                    if unique_id_uses_count:
+                        if not count:
+                            raise ValueError(
+                                f"Initial registration of  unique id {unique_id} was "
+                                "specified to use a counter. Subsequent register "
+                                "calls to unique id must specify use of a counter "
+                                "as well."
+                            )
+                        else:
+                            self._unique_id_handlers[unique_id]['count'] += 1
                     else:
-                        self._unique_id_handlers[unique_id]['count'] += 1
+                        if count:
+                            raise ValueError(
+                                f"Initial registration of unique id {unique_id} was "
+                                "specified to not use a counter. Subsequent "
+                                "register calls to unique id must specify not to "
+                                "use a counter as well."
+                            )
+                    return
                 else:
-                    if count:
-                        raise ValueError(
-                            f"Initial registration of unique id {unique_id} was "
-                            "specified to not use a counter. Subsequent "
-                            "register calls to unique id must specify not to "
-                            "use a counter as well."
-                        )
-                return
+                    # Note that the trie knows nothing about the unique
+                    # id.  We track uniqueness in this class via the
+                    # _unique_id_handlers.
+                    self._handlers.append_item(
+                        event_name, handler, section=section
+                    )
+                    unique_id_handler_item = {'handler': handler}
+                    if unique_id_uses_count:
+                        unique_id_handler_item['count'] = 1
+                    self._unique_id_handlers[unique_id] = unique_id_handler_item
             else:
-                # Note that the trie knows nothing about the unique
-                # id.  We track uniqueness in this class via the
-                # _unique_id_handlers.
                 self._handlers.append_item(
                     event_name, handler, section=section
                 )
-                unique_id_handler_item = {'handler': handler}
-                if unique_id_uses_count:
-                    unique_id_handler_item['count'] = 1
-                self._unique_id_handlers[unique_id] = unique_id_handler_item
-        else:
-            self._handlers.append_item(event_name, handler, section=section)
-        # Super simple caching strategy for now, if we change the registrations
-        # clear the cache.  This has the opportunity for smarter invalidations.
-        self._lookup_cache = {}
+            # Super simple caching strategy for now, if we change the
+            # registrations clear the cache.  This has the opportunity for
+            # smarter invalidations.
+            self._lookup_cache = {}
 
     def unregister(
         self,
@@ -354,47 +376,59 @@ class HierarchicalEmitter(BaseEventHooks):
         unique_id=None,
         unique_id_uses_count=False,
     ):
-        if unique_id is not None:
-            try:
-                count = self._unique_id_handlers[unique_id].get('count', None)
-            except KeyError:
-                # There's no handler matching that unique_id so we have
-                # nothing to unregister.
-                return
-            if unique_id_uses_count:
-                if count is None:
-                    raise ValueError(
-                        f"Initial registration of unique id {unique_id} was specified to "
-                        "use a counter. Subsequent unregister calls to unique "
-                        "id must specify use of a counter as well."
+        with self._lock:
+            if unique_id is not None:
+                try:
+                    count = self._unique_id_handlers[unique_id].get(
+                        'count', None
                     )
-                elif count == 1:
+                except KeyError:
+                    # There's no handler matching that unique_id so we have
+                    # nothing to unregister.
+                    return
+                if unique_id_uses_count:
+                    if count is None:
+                        raise ValueError(
+                            f"Initial registration of unique id {unique_id} was specified to "
+                            "use a counter. Subsequent unregister calls to unique "
+                            "id must specify use of a counter as well."
+                        )
+                    elif count == 1:
+                        handler = self._unique_id_handlers.pop(unique_id)[
+                            'handler'
+                        ]
+                    else:
+                        self._unique_id_handlers[unique_id]['count'] -= 1
+                        return
+                else:
+                    if count:
+                        raise ValueError(
+                            f"Initial registration of unique id {unique_id} was specified "
+                            "to not use a counter. Subsequent unregister calls "
+                            "to unique id must specify not to use a counter as "
+                            "well."
+                        )
                     handler = self._unique_id_handlers.pop(unique_id)[
                         'handler'
                     ]
-                else:
-                    self._unique_id_handlers[unique_id]['count'] -= 1
-                    return
-            else:
-                if count:
-                    raise ValueError(
-                        f"Initial registration of unique id {unique_id} was specified "
-                        "to not use a counter. Subsequent unregister calls "
-                        "to unique id must specify not to use a counter as "
-                        "well."
-                    )
-                handler = self._unique_id_handlers.pop(unique_id)['handler']
-        try:
-            self._handlers.remove_item(event_name, handler)
-            self._lookup_cache = {}
-        except ValueError:
-            pass
+            try:
+                self._handlers.remove_item(event_name, handler)
+                self._lookup_cache = {}
+            except ValueError:
+                pass
 
     def __copy__(self):
         new_instance = self.__class__()
-        new_state = self.__dict__.copy()
-        new_state['_handlers'] = copy.copy(self._handlers)
-        new_state['_unique_id_handlers'] = copy.copy(self._unique_id_handlers)
+        with self._lock:
+            new_state = self.__dict__.copy()
+            new_state['_handlers'] = copy.copy(self._handlers)
+            new_state['_unique_id_handlers'] = copy.copy(
+                self._unique_id_handlers
+            )
+        # The copy keeps its own lock (created by __init__ above) rather than
+        # sharing the source emitter's lock, so two independent emitters don't
+        # serialize against each other.
+        new_state['_lock'] = new_instance._lock
         new_instance.__dict__ = new_state
         return new_instance
 
